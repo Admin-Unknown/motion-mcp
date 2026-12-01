@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defaultTaskDueDate, todayYmd } from "./dates.js";
+import { defaultTaskDueDate, todayYmd, workingDaysDueDate } from "./dates.js";
 
 const PRIORITIES = ["ASAP", "HIGH", "MEDIUM", "LOW"];
 const DEADLINE_TYPES = ["HARD", "SOFT"];
@@ -7,6 +7,13 @@ const TASK_TYPES = ["task", "reminder"];
 const SCHEDULE = "Work Hours";
 const DEFAULT_LIMIT = 50;
 const MAX_PAGES = 100; // safety cap for cursor pagination
+const RECONCILE_MAX = 5; // pending tasks re-labelled per create_task call
+const SETUP_MARKER_RE = /motion-mcp-(pending|done):([A-Za-z0-9_-]+)/g;
+const PENDING_MARKER_RE = /motion-mcp-pending:([A-Za-z0-9_-]+)/g;
+const UNKNOWN_LABEL_RE = /Unknown workspace label: (.+)/;
+
+export const setupTaskName = (label) =>
+  `[motion-mcp] Create label "${label}" in this workspace`;
 
 export function createConfig({
   envWorkspaceId = null,
@@ -123,6 +130,143 @@ export function descriptionHasSource(description, sourceUrl) {
 }
 
 // ---------------------------------------------------------------------------
+// Missing-label fallback + setup task machinery
+//
+// Motion labels can only be created in the UI. When the default label does not
+// exist yet, every create that names it fails with a 404
+// "Unknown workspace label: <name>". We then: drop unknown labels and retry,
+// keep an urgent setup task asking the user to create the label, and track the
+// affected todos as `motion-mcp-pending:<taskId> <sourceUrl|->` comments on
+// that task. Once the label exists, the next create_task reconciles pending
+// todos (re-applies the label, posts `motion-mcp-done:<taskId>`) and completes
+// the setup task(s). All state lives in Motion — nothing is stored locally.
+// ---------------------------------------------------------------------------
+
+export function unknownLabelFrom(err) {
+  if (err?.status !== 404) return null;
+  const m = UNKNOWN_LABEL_RE.exec(err.motionMessage ?? "");
+  return m ? m[1].trim() : null;
+}
+
+// Calls send(labels); on an unknown-label 404 removes that label and retries
+// until success or the failure is something else / a label not in the list.
+export async function withLabelFallback(labels, send) {
+  const dropped = [];
+  let current = [...labels];
+  for (;;) {
+    try {
+      const result = await send(current);
+      return { result, dropped };
+    } catch (err) {
+      const bad = unknownLabelFrom(err);
+      if (bad === null || !current.includes(bad)) throw err;
+      dropped.push(bad);
+      current = current.filter((l) => l !== bad);
+    }
+  }
+}
+
+export async function findOpenSetupTasks(client, config, workspaceId) {
+  const name = setupTaskName(config.defaultLabel);
+  const tasks = await collectTasks(client, { workspaceId, name }, Number.MAX_SAFE_INTEGER);
+  return tasks.filter((t) => !t.completed && t.name === name);
+}
+
+async function createSetupTask(client, config, workspaceId) {
+  const label = config.defaultLabel;
+  return client.createTask({
+    name: setupTaskName(label),
+    workspaceId,
+    duration: 15,
+    priority: "ASAP",
+    dueDate: workingDaysDueDate(config.now(), 1),
+    autoScheduled: {
+      startDate: todayYmd(config.now()),
+      deadlineType: "SOFT",
+      schedule: SCHEDULE,
+    },
+    description:
+      `Devin bots tried to add todos to this workspace with the label \`${label}\`, ` +
+      `which does not exist in this Motion workspace (Motion labels cannot be ` +
+      `created via the API).\n\n` +
+      `Please create a label named \`${label}\` in this workspace's settings ` +
+      `(Labels). The affected todos were created without the label and are ` +
+      `listed in this task's comments. After creating the label nothing else ` +
+      `is needed — the next todo a bot adds will tag them and complete this task.`,
+  });
+}
+
+async function collectComments(client, taskId) {
+  const all = [];
+  let cursor;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const resp = await client.listComments(taskId, cursor);
+    all.push(...(resp?.comments ?? []));
+    cursor = resp?.meta?.nextCursor;
+    if (!cursor) break;
+  }
+  return all;
+}
+
+// Scans comments on all open setup tasks. Returns { pending, done } where
+// pending = [{ taskId, setupTaskId, content }] for pending entries not yet
+// marked done, and done = Set<taskId>. (Exported for scripts/smoke.js.)
+export async function scanSetupState(client, setupTasks) {
+  const done = new Set();
+  const entries = [];
+  for (const st of setupTasks) {
+    const comments = await collectComments(client, st.id);
+    for (const c of comments) {
+      const content = c?.content ?? "";
+      for (const m of content.matchAll(SETUP_MARKER_RE)) {
+        if (m[1] === "done") done.add(m[2]);
+        else entries.push({ taskId: m[2], setupTaskId: st.id, content });
+      }
+    }
+  }
+  return { pending: entries.filter((e) => !done.has(e.taskId)), done };
+}
+
+// Pending entries (not done) whose comment content contains the sourceUrl.
+async function findPendingBySource(client, setupTasks, sourceUrl) {
+  const done = new Set();
+  const hits = [];
+  for (const st of setupTasks) {
+    const comments = await collectComments(client, st.id);
+    for (const c of comments) {
+      const content = c?.content ?? "";
+      for (const m of content.matchAll(SETUP_MARKER_RE)) {
+        if (m[1] === "done") done.add(m[2]);
+      }
+      if (descriptionHasSource(content, sourceUrl)) {
+        for (const m of content.matchAll(PENDING_MARKER_RE)) {
+          hits.push({ taskId: m[1], setupTaskId: st.id });
+        }
+      }
+    }
+  }
+  return hits.filter((h) => !done.has(h.taskId));
+}
+
+async function statusNameForCompletion(client, workspaceId, completed) {
+  const statuses = await client.getStatuses(workspaceId);
+  const wanted = completed
+    ? statuses?.find((s) => s.isResolvedStatus)
+    : statuses?.find((s) => s.isDefaultStatus);
+  if (!wanted) {
+    throw new Error(
+      `No ${completed ? "resolved" : "default"} status found for workspace ${workspaceId}`,
+    );
+  }
+  return wanted.name;
+}
+
+async function completeTask(client, config, workspaceId, taskId) {
+  const status = await statusNameForCompletion(client, workspaceId, true);
+  return client.updateTask(taskId, { status });
+}
+
+// ---------------------------------------------------------------------------
 // Tool handlers: async (client, config, args) => result object
 // ---------------------------------------------------------------------------
 
@@ -236,6 +380,9 @@ export const TOOLS = {
       const workspaceId = await resolveWorkspaceId(client, config, args.workspaceId);
       const sourceUrl = args.sourceUrl;
 
+      // Open setup tasks are needed both for comment-based dedupe and reconcile.
+      const setupTasks = await findOpenSetupTasks(client, config, workspaceId);
+
       if (sourceUrl) {
         const existing = await collectTasks(
           client,
@@ -247,6 +394,21 @@ export const TOOLS = {
         );
         if (dup) {
           return { created: false, reason: "duplicate", task: compactTask(dup) };
+        }
+
+        // The label-based list finds nothing while the label is missing, so
+        // also scan pending comments on open setup tasks for the sourceUrl.
+        if (setupTasks.length) {
+          for (const hit of await findPendingBySource(client, setupTasks, sourceUrl)) {
+            try {
+              const t = await client.getTask(hit.taskId);
+              if (!t.completed) {
+                return { created: false, reason: "duplicate", task: compactTask(t) };
+              }
+            } catch (err) {
+              if (err?.status !== 404) throw err; // stale entry: ignore
+            }
+          }
         }
       }
 
@@ -264,13 +426,83 @@ export const TOOLS = {
           deadlineType: args.deadlineType ?? "SOFT",
           config,
         }),
-        labels: [...new Set([...(args.labels ?? []), config.defaultLabel])],
       };
       const description = buildDescription(args.description, sourceUrl);
       if (description) body.description = description;
 
-      const created = await client.createTask(body);
-      return { created: true, task: compactTask(created) };
+      const labels = [...new Set([...(args.labels ?? []), config.defaultLabel])];
+      const { result: created, dropped } = await withLabelFallback(labels, (ls) =>
+        // Motion 400s on an empty labels array — omit the key instead.
+        client.createTask(ls.length ? { ...body, labels: ls } : { ...body }),
+      );
+
+      const result = { created: true, task: compactTask(created) };
+      const defaultDropped = dropped.includes(config.defaultLabel);
+      const otherDropped = dropped.filter((l) => l !== config.defaultLabel);
+      if (otherDropped.length) result.droppedLabels = otherDropped;
+
+      if (defaultDropped) {
+        // The default label does not exist yet: track this todo as a pending
+        // comment on the (first) open setup task, creating one if needed.
+        let setupTask = setupTasks[0];
+        if (!setupTask) {
+          setupTask = await createSetupTask(client, config, workspaceId);
+        }
+        await client.createComment({
+          taskId: setupTask.id,
+          content: "`motion-mcp-pending:" + created.id + "` `" + (sourceUrl ?? "-") + "`",
+        });
+        result.labelPending = config.defaultLabel;
+        result.setupTaskId = setupTask.id;
+      } else if (setupTasks.length) {
+        // The default label was applied, so it exists now: reconcile pending
+        // todos tracked on the open setup task(s).
+        const { pending } = await scanSetupState(client, setupTasks);
+        const reconciled = [];
+        const reconcileErrors = [];
+        let processed = 0;
+        for (const entry of pending.slice(0, RECONCILE_MAX)) {
+          try {
+            const t = await client.getTask(entry.taskId);
+            const keep = (t.labels ?? []).map((l) => l.name);
+            await client.updateTask(entry.taskId, {
+              labels: [...new Set([...keep, config.defaultLabel])],
+            });
+            await client.createComment({
+              taskId: entry.setupTaskId,
+              content: "`motion-mcp-done:" + entry.taskId + "`",
+            });
+            reconciled.push(entry.taskId);
+            processed += 1;
+          } catch (err) {
+            if (err?.status === 404) {
+              // Task deleted since it was queued — still record it as done.
+              await client.createComment({
+                taskId: entry.setupTaskId,
+                content: "`motion-mcp-done:" + entry.taskId + "`",
+              });
+              processed += 1;
+            } else {
+              reconcileErrors.push({
+                taskId: entry.taskId,
+                message: err instanceof Error ? err.message : String(err),
+              });
+              break;
+            }
+          }
+        }
+        if (reconciled.length) result.reconciled = reconciled;
+        if (reconcileErrors.length) result.reconcileErrors = reconcileErrors;
+        const remaining = pending.length - processed;
+        if (remaining > 0) result.reconcileRemaining = remaining;
+        if (remaining === 0 && reconcileErrors.length === 0) {
+          for (const st of setupTasks) {
+            await completeTask(client, config, workspaceId, st.id);
+          }
+        }
+      }
+
+      return result;
     },
   },
 
@@ -368,22 +600,28 @@ export const TOOLS = {
         const workspaceId =
           existing?.workspace?.id ??
           (await resolveWorkspaceId(client, config, undefined));
-        const statuses = await client.getStatuses(workspaceId);
-        const wanted = args.completed
-          ? statuses?.find((s) => s.isResolvedStatus)
-          : statuses?.find((s) => s.isDefaultStatus);
-        if (!wanted) {
-          throw new Error(
-            `No ${args.completed ? "resolved" : "default"} status found for workspace ${workspaceId}`,
-          );
-        }
-        patch.status = wanted.name;
+        patch.status = await statusNameForCompletion(client, workspaceId, args.completed);
       }
 
       if (Object.keys(patch).length === 0) {
         throw new Error("No fields provided to update");
       }
 
+      if (patch.labels !== undefined) {
+        const { labels: requestedLabels, ...rest } = patch;
+        const { result: updated, dropped } = await withLabelFallback(requestedLabels, (ls) => {
+          // Motion 400s on an empty labels array — omit the key; if that leaves
+          // nothing to patch, just re-read the task instead of sending a PATCH.
+          if (ls.length) return client.updateTask(taskId, { ...rest, labels: ls });
+          return Object.keys(rest).length
+            ? client.updateTask(taskId, rest)
+            : client.getTask(taskId);
+        });
+        if (dropped.length) {
+          return { task: compactTask(updated), droppedLabels: dropped };
+        }
+        return compactTask(updated);
+      }
       const updated = await client.updateTask(taskId, patch);
       return compactTask(updated);
     },

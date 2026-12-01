@@ -34,13 +34,35 @@ only by `scripts/smoke.js` to clean up resources it created itself.)
 The client serialises requests at least 5s apart (12 req/min individual-plan
 rate limit) and retries HTTP 429 up to 3 times honouring `Retry-After`.
 
+## Labels must exist in Motion
+
+Motion has no API to create labels — they are made in the UI. When a create
+names a label that doesn't exist in the workspace, Motion fails with a 404
+`Unknown workspace label: <name>`. The tools handle this automatically:
+
+- **Fallback**: the missing label is dropped and the request retried, so the
+  todo is still created. Other unknown labels are dropped the same way and
+  reported as `droppedLabels` in the result.
+- **Setup task**: if it is the *default* label (`MOTION_DEFAULT_LABEL`, usually
+  `devin`) that is missing, an urgent ASAP task named
+  `[motion-mcp] Create label "devin" in this workspace` is created (once —
+  existing open ones are reused). It explains what to do; the affected todos
+  are tracked as `motion-mcp-pending:<taskId> <sourceUrl>` comments on it, and
+  the create result includes `labelPending` + `setupTaskId`.
+- **Dedupe still works**: while the label is missing, sourceUrl dedupe falls
+  back to scanning those pending comments.
+- **Auto-reconcile**: once the label exists, the next `create_task` call
+  re-applies it to up to 5 pending todos per call (`reconciled`, capped as
+  `reconcileRemaining`), posts `motion-mcp-done:<taskId>` comments, and
+  completes the setup task(s) when nothing remains pending.
+
 ## Setup: Devin Cloud bot
 
 Bot settings → Connections → add custom MCP:
 
 - **Transport**: STDIO
 - **Command**: `npx`
-- **Args**: `["-y", "--allow-git=root", "github:Admin-Unknown/motion-mcp#v0.1.0"]`
+- **Args**: `["-y", "--allow-git=root", "github:Admin-Unknown/motion-mcp#v0.2.0"]`
 - **Env**: `MOTION_API_KEY` = your Motion API key (store it as the env value);
   optionally `MOTION_WORKSPACE_ID`.
 
@@ -50,7 +72,7 @@ the bot/workspace so the agent knows *when* to create Motion todos.
 ## Setup: local Devin CLI
 
 ```bash
-devin mcp add -s user motion -- npx -y --allow-git=root github:Admin-Unknown/motion-mcp#v0.1.0
+devin mcp add -s user motion -- npx -y --allow-git=root github:Admin-Unknown/motion-mcp#v0.2.0
 export MOTION_API_KEY=...   # or add to your shell profile / .env
 ```
 

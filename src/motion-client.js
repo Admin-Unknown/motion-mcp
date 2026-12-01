@@ -49,7 +49,7 @@ export function createMotionClient({
     return null;
   }
 
-  async function errorMessage(response) {
+  async function toError(response) {
     let detail = "";
     try {
       const text = await response.text();
@@ -64,9 +64,12 @@ export function createMotionClient({
     } catch {
       // ignore body read failures
     }
-    return new Error(
+    const err = new Error(
       `Motion API error ${response.status}` + (detail ? `: ${detail}` : ""),
     );
+    err.status = response.status;
+    err.motionMessage = detail;
+    return err;
   }
 
   async function send(method, path, { query, body } = {}) {
@@ -103,7 +106,7 @@ export function createMotionClient({
         await sleep(waitMs);
         continue;
       }
-      if (!response.ok) throw await errorMessage(response);
+      if (!response.ok) throw await toError(response);
       if (response.status === 204) return null;
       const text = await response.text();
       return text ? JSON.parse(text) : null;
@@ -148,6 +151,10 @@ export function createMotionClient({
     // GET /v1/statuses?workspaceId= -> [{ name, isDefaultStatus, isResolvedStatus }]
     getStatuses: (workspaceId) =>
       request("GET", "/statuses", { query: { workspaceId } }),
+
+    // GET /v1/comments?taskId=&cursor= -> { meta, comments[] }
+    listComments: (taskId, cursor) =>
+      request("GET", "/comments", { query: { taskId, cursor } }),
 
     // POST /v1/comments { taskId, content }
     createComment: (body) => request("POST", "/comments", { body }),

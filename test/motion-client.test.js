@@ -76,6 +76,30 @@ test("non-2xx error message includes status and Motion error message", async () 
   await assert.rejects(client.listWorkspaces(), /Motion API error 400: workspaceId is required/);
 });
 
+test("thrown errors carry .status and .motionMessage", async () => {
+  const { client } = makeClient({
+    responses: [{ status: 404, json: { message: "Unknown workspace label: devin" } }],
+  });
+  const err = await client.listWorkspaces().then(
+    () => null,
+    (e) => e,
+  );
+  assert.equal(err.status, 404);
+  assert.equal(err.motionMessage, "Unknown workspace label: devin");
+  assert.match(err.message, /404.*Unknown workspace label: devin/);
+});
+
+test("listComments sends taskId and cursor query params", async () => {
+  const { client, calls } = makeClient({
+    responses: [{ status: 200, json: { comments: [], meta: {} } }],
+  });
+  await client.listComments("t1", "cursor-9");
+  const url = new URL(calls[0].url);
+  assert.equal(url.pathname, "/v1/comments");
+  assert.equal(url.searchParams.get("taskId"), "t1");
+  assert.equal(url.searchParams.get("cursor"), "cursor-9");
+});
+
 test("429s beyond the retry limit throw an error including status", async () => {
   const { client } = makeClient({
     responses: Array.from({ length: 5 }, () => ({ status: 429, body: "rate limited" })),

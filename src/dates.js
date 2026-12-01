@@ -17,11 +17,16 @@ export function addWorkingDays(date, n) {
   return d;
 }
 
-// Default task due date: 3 working days from `now` at 17:00 UTC, as an ISO string.
-export function defaultTaskDueDate(now) {
-  const d = addWorkingDays(now, 3);
+// `n` working days from `now` at 17:00 UTC, as an ISO string.
+export function workingDaysDueDate(now, n) {
+  const d = addWorkingDays(now, n);
   d.setUTCHours(17, 0, 0, 0);
   return d.toISOString();
+}
+
+// Default task due date: 3 working days from `now` at 17:00 UTC, as an ISO string.
+export function defaultTaskDueDate(now) {
+  return workingDaysDueDate(now, 3);
 }
 
 // YYYY-MM-DD in UTC, used for autoScheduled.startDate.

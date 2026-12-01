@@ -1,6 +1,6 @@
 {
   "name": "motion-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "STDIO MCP server exposing Motion (usemotion.com) todo/task tools for Devin sessions and bots",
   "type": "module",
   "bin": {

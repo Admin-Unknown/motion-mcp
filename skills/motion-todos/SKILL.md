@@ -50,6 +50,12 @@ the user's todo list.
   `description` replaces the existing one — pass `sourceUrl` again alongside it
   so the source link (and dedupe) is kept. The `devin` default label is always
   retained when updating `labels`.
+- **Missing labels**: if `create_task` returns `labelPending`, the default
+  label doesn't exist in the workspace yet — tell the user an urgent setup
+  task was added in Motion asking them to create it; once they do, the next
+  create auto-tags the pending todos and completes that task. If the result
+  includes `droppedLabels`, mention which labels were skipped because they
+  don't exist in the workspace.
 - `add_comment` for extra context or status notes on an existing task.
 - `list_tasks` to find an existing task before updating it.
 
